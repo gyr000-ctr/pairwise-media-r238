@@ -286,7 +286,161 @@ pub fn baseline(data: &[u8]) -> Result<Report, Code> {
 
 // ---- 待实现 ----
 
+/// 8×8 位转置：输入 u64 的字节 i 承载 8 个元素在同一字节 lane 上的 8 位，
+/// 输出 u64 的字节 bb 承载位平面 bb 的 8 个连续位（元素 i 在 bit i）。
+/// 经典 delta-swap，纯寄存器、无查表、无分配。
+#[inline(always)]
+fn transpose8(mut x: u64) -> u64 {
+    // 相邻字节交换 1 位
+    let t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x = x ^ t ^ (t << 7);
+    // 2 字节组交换 2 位
+    let t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x = x ^ t ^ (t << 14);
+    // 4 字节组交换 4 位
+    let t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x = x ^ t ^ (t << 28);
+    x
+}
+
+/// 处理一个宽度为 W（1/2/4/8）的有效帧：连续推进转置流并逐元素 Kahan 求和。
+/// `body` 是该帧恰好 `nelem * W` 字节的载荷。
+///
+/// 转置流布局（与 baseline 逐位物化后打包的 flat 缓冲逐字节相同）：
+/// 每 64 个元素一块；块内按 0..W*8 的平面顺序，每平面产出一个小端 u64，
+/// 元素 i 占 bit i，越界元素补 0。
+#[inline(always)]
+fn process_frame<const W: usize>(body: &[u8], nelem: usize, rep: &mut Report, total: &mut f64, comp: &mut f64) {
+    rep.planes += (W * 8) as u32;
+    let nblocks = nelem.div_ceil(64);
+    rep.blocks += nblocks as u64;
+
+    // 取值合计：与 baseline 相同的元素顺序、相同的解码与 Kahan 运算。
+    for e in 0..nelem {
+        kahan(total, comp, elem_value(&body[e * W..e * W + W], W));
+    }
+
+    // planes[p] 累积当前块内位平面 p 的 64 位字；512 字节常驻栈。
+    let mut planes = [0u64; 64];
+    let base = body.as_ptr();
+    let mut full_blocks = nelem / 64;
+    let mut rem = nelem;
+    let mut block = 0usize;
+
+    // 满块：所有 8 元素组都完整，原始指针顺序读，无边界检查。
+    while full_blocks > 0 {
+        for p in planes.iter_mut() {
+            *p = 0;
+        }
+        for g in 0..8usize {
+            let e0 = block * 64 + g * 8;
+            for lane in 0..W {
+                // 安全前提：e0+7 < nelem，故 (e0+7)*W+(W-1) <= nelem*W-1 < body.len()。
+                let x = unsafe {
+                    let p = base.add(e0 * W + lane);
+                    u64::from_le_bytes([
+                        *p,
+                        *p.add(W),
+                        *p.add(2 * W),
+                        *p.add(3 * W),
+                        *p.add(4 * W),
+                        *p.add(5 * W),
+                        *p.add(6 * W),
+                        *p.add(7 * W),
+                    ])
+                };
+                let t = transpose8(x);
+                for bb in 0..8usize {
+                    let plane = lane * 8 + bb;
+                    planes[plane] |= ((t >> (8 * bb)) & 0xFF) << (g * 8);
+                }
+            }
+        }
+        for word in planes.iter().take(W * 8) {
+            rep.ones += word.count_ones() as u64;
+            rep.digest = mix(rep.digest, *word);
+        }
+        full_blocks -= 1;
+        rem -= 64;
+        block += 1;
+    }
+
+    // 尾块（不足 64 元素）：缺失元素保持 0，安全索引；nelem 是 64 倍数时不进入。
+    if rem > 0 {
+        for p in planes.iter_mut() {
+            *p = 0;
+        }
+        let e0 = block * 64;
+        for g in 0..8usize {
+            let ge = g * 8;
+            if ge >= rem {
+                break;
+            }
+            for lane in 0..W {
+                let mut x = 0u64;
+                for i in 0..8usize {
+                    if ge + i < rem {
+                        let idx = (e0 + ge + i) * W + lane;
+                        x |= (body[idx] as u64) << (8 * i);
+                    }
+                }
+                let t = transpose8(x);
+                for bb in 0..8usize {
+                    let plane = lane * 8 + bb;
+                    planes[plane] |= ((t >> (8 * bb)) & 0xFF) << ge;
+                }
+            }
+        }
+        for word in planes.iter().take(W * 8) {
+            rep.ones += word.count_ones() as u64;
+            rep.digest = mix(rep.digest, *word);
+        }
+    }
+}
+
 /// 逐帧拆位平面并汇总；错误码见 Code，标记帧与尾部残头按跳过型计数。
+///
+/// 严格复刻 baseline 的判定顺序：残头跳过 → 元素数 40001 → 宽度 40002 →
+/// 载荷不足 40003 → 保留位 40004 → 标记帧跳过；致命错误立即终止且不修改任何全局
+/// 状态（本函数无静态量），因此坏输入之后再次调用入口仍得到确定结果。
 pub fn planes(data: &[u8]) -> Result<Report, Code> {
-    todo!()
+    let mut rep = Report::empty();
+    let mut total = 0.0f64;
+    let mut comp = 0.0f64;
+    let n = data.len();
+    let mut off = 0usize;
+
+    while off < n {
+        // 不足 8 字节的残头：跳过型，整帧忽略并结束。
+        if n - off < 8 {
+            rep.tails += 1;
+            break;
+        }
+        let (nelem, w, wf) = read_header(data, off)?;
+        let need = nelem * w;
+        if n - off - 8 < need {
+            return Err(Code::PayloadShort);
+        }
+        if wf & !0xFu32 != 0 {
+            return Err(Code::WidthReserved);
+        }
+        if w == 0 {
+            // 标记帧：无载荷，跳过型。
+            rep.markers += 1;
+            off += 8;
+            continue;
+        }
+        rep.frames += 1;
+        let body = &data[off + 8..off + 8 + need];
+        match w {
+            1 => process_frame::<1>(body, nelem, &mut rep, &mut total, &mut comp),
+            2 => process_frame::<2>(body, nelem, &mut rep, &mut total, &mut comp),
+            4 => process_frame::<4>(body, nelem, &mut rep, &mut total, &mut comp),
+            _ => process_frame::<8>(body, nelem, &mut rep, &mut total, &mut comp),
+        }
+        off += 8 + need;
+    }
+
+    rep.total = total + comp;
+    Ok(rep)
 }
